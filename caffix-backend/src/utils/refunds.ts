@@ -2171,6 +2171,7 @@ export async function reconcileAuthoritativeGatewayRefundOutcome(
     amount_paise: number;
     currency?: string | null;
     refundId?: string | null;
+    idempotencyKey?: string | null;
     processed_at?: string;
     notes?: string | null;
     machineId?: string | null;
@@ -2179,6 +2180,7 @@ export async function reconcileAuthoritativeGatewayRefundOutcome(
 ): Promise<{ refund: RefundRecord; order: any; isReplay: boolean }> {
   const normalizedOrderId = String(params.orderId).trim();
   const rpRefundId = String(params.razorpayRefundId).trim();
+  const normalizedPaymentId = params.razorpayPaymentId ? String(params.razorpayPaymentId).trim() : '';
   const amountPaise = Number(params.amount_paise);
   const currency = String(params.currency || 'INR').trim().toUpperCase();
   const nowIso = new Date().toISOString();
@@ -2194,7 +2196,7 @@ export async function reconcileAuthoritativeGatewayRefundOutcome(
     throw new BadRequestError(`Authoritative refund amount must be a positive safe integer in paise (received: ${params.amount_paise})`);
   }
 
-  // 1. Look for existing refund by razorpay_refund_id, or custom refundId
+  // 1a. Strongest correlation: razorpay_refund_id, or explicit refundId (receipt / notes.refund_id)
   let existingRefund: RefundRecord | null = null;
   if (db && db.get) {
     const row = await db.get(
@@ -2212,7 +2214,10 @@ export async function reconcileAuthoritativeGatewayRefundOutcome(
     if (params.refundId) {
       const doc = await firestore.collection('refunds').doc(params.refundId).get();
       if (doc.exists) {
-        existingRefund = mapFirestoreRefundToRecord(doc.data(), doc.id);
+        const candidate = mapFirestoreRefundToRecord(doc.data(), doc.id);
+        if (candidate.order_id === normalizedOrderId) {
+          existingRefund = candidate;
+        }
       }
     }
     if (!existingRefund && rpRefundId) {
@@ -2227,13 +2232,131 @@ export async function reconcileAuthoritativeGatewayRefundOutcome(
     }
   }
 
-  // Check in-memory mirror if not in SQLite
+  // Check in-memory mirror if not in SQLite/Firestore
   if (!existingRefund) {
     for (const r of syncedRefundsStore.values()) {
-      if (r.razorpay_refund_id === rpRefundId || (params.refundId && r.id === params.refundId)) {
+      if (
+        r.razorpay_refund_id === rpRefundId ||
+        (params.refundId && r.id === params.refundId && r.order_id === normalizedOrderId)
+      ) {
         existingRefund = r;
         break;
       }
+    }
+  }
+
+  // 1b. Deterministic idempotency_key correlation (explicit notes.idempotency_key or auto_refund_<orderId>)
+  if (!existingRefund) {
+    const candidateKeys = Array.from(
+      new Set(
+        [
+          params.idempotencyKey ? String(params.idempotencyKey).trim() : '',
+          `auto_refund_${normalizedOrderId}`
+        ].filter(Boolean)
+      )
+    );
+    for (const key of candidateKeys) {
+      if (db && db.get) {
+        const row = await db.get(
+          'SELECT * FROM refunds WHERE order_id = ? AND idempotency_key = ?',
+          [normalizedOrderId, key]
+        );
+        if (row) {
+          const candidate = mapFirestoreRefundToRecord(row, row.id);
+          if (!candidate.razorpay_refund_id || candidate.razorpay_refund_id === rpRefundId) {
+            existingRefund = candidate;
+            break;
+          }
+        }
+      }
+      if (!existingRefund && isFirestoreActive()) {
+        const firestore = getFirestoreInstance()!;
+        const idemSnap = await firestore.collection('refund_idempotency').doc(key).get();
+        if (idemSnap.exists) {
+          const idemData = idemSnap.data() as any;
+          const mappedRefundId = idemData?.refund_id ? String(idemData.refund_id).trim() : '';
+          if (mappedRefundId && idemData?.order_id === normalizedOrderId) {
+            const refSnap = await firestore.collection('refunds').doc(mappedRefundId).get();
+            const candidate = refSnap.exists
+              ? mapFirestoreRefundToRecord(refSnap.data(), refSnap.id)
+              : (idemData?.refund ? mapFirestoreRefundToRecord(idemData.refund, mappedRefundId) : null);
+            if (
+              candidate &&
+              candidate.order_id === normalizedOrderId &&
+              (!candidate.razorpay_refund_id || candidate.razorpay_refund_id === rpRefundId)
+            ) {
+              existingRefund = candidate;
+              break;
+            }
+          }
+        }
+      }
+      if (!existingRefund) {
+        for (const r of syncedRefundsStore.values()) {
+          if (
+            r.order_id === normalizedOrderId &&
+            r.idempotency_key === key &&
+            (!r.razorpay_refund_id || r.razorpay_refund_id === rpRefundId)
+          ) {
+            existingRefund = r;
+            break;
+          }
+        }
+        if (existingRefund) break;
+      }
+    }
+  }
+
+  // 1c. Order ID + Payment ID + Amount correlation for open PENDING reservation (must be unambiguous)
+  if (!existingRefund) {
+    const pendingCandidatesById = new Map<string, RefundRecord>();
+    const addCandidateIfEligible = (r: RefundRecord | null) => {
+      if (!r || r.order_id !== normalizedOrderId) return;
+      if (r.status !== 'PENDING') return;
+      if (r.razorpay_refund_id && r.razorpay_refund_id !== rpRefundId) return;
+      if (normalizedPaymentId && r.razorpay_payment_id && r.razorpay_payment_id !== normalizedPaymentId) return;
+      if (Number(r.amount_paise) !== amountPaise) return;
+      pendingCandidatesById.set(r.id, r);
+    };
+
+    if (isFirestoreActive()) {
+      const firestore = getFirestoreInstance()!;
+      const subSnap = await firestore
+        .collection('orders')
+        .doc(normalizedOrderId)
+        .collection('refunds')
+        .get();
+      subSnap?.forEach?.((doc: any) => {
+        const data = typeof doc.data === 'function' ? doc.data() : doc.data;
+        if (data) addCandidateIfEligible(mapFirestoreRefundToRecord(data, doc.id));
+      });
+    }
+    if (db && db.all) {
+      const rows = await db.all(
+        "SELECT * FROM refunds WHERE order_id = ? AND status = 'PENDING'",
+        [normalizedOrderId]
+      );
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          addCandidateIfEligible(mapFirestoreRefundToRecord(row, row.id));
+        }
+      }
+    }
+    for (const r of syncedRefundsStore.values()) {
+      addCandidateIfEligible(r);
+    }
+
+    const candidates = Array.from(pendingCandidatesById.values());
+    if (candidates.length > 1) {
+      logger.error(
+        `[AMBIGUOUS_PENDING_REFUND_MATCH] Multiple (${candidates.length}) eligible PENDING reservations found for order ${normalizedOrderId} matching amount=${amountPaise} paise while reconciling gateway refund ${rpRefundId}. Failing closed for manual reconciliation.`
+      );
+      throw new ConflictError(
+        `Ambiguous pending refund reservations (${candidates.length}) for order ${normalizedOrderId}; manual reconciliation required.`
+      );
+    }
+    if (candidates.length === 1) {
+      existingRefund = candidates[0];
     }
   }
 

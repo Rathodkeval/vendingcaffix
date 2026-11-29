@@ -443,7 +443,23 @@ export const handleRazorpayWebhook = async (
         if (refundEntity) {
           const rpRefundId = String(refundEntity.id || '').trim();
           const rpPaymentId = String(refundEntity.payment_id || '').trim();
-          const receiptRefundId = refundEntity.receipt ? String(refundEntity.receipt).trim() : null;
+          const refundNotes =
+            refundEntity.notes && typeof refundEntity.notes === 'object' ? refundEntity.notes : {};
+          const notesRefundId =
+            typeof refundNotes.refund_id === 'string' && refundNotes.refund_id.trim()
+              ? refundNotes.refund_id.trim()
+              : null;
+          const notesOrderId =
+            typeof refundNotes.order_id === 'string' && refundNotes.order_id.trim()
+              ? refundNotes.order_id.trim()
+              : null;
+          const notesIdempotencyKey =
+            typeof refundNotes.idempotency_key === 'string' && refundNotes.idempotency_key.trim()
+              ? refundNotes.idempotency_key.trim()
+              : null;
+          const receiptRefundId = refundEntity.receipt
+            ? String(refundEntity.receipt).trim()
+            : notesRefundId;
           const rawRefundAmount = refundEntity.amount;
           const refundAmountPaise = Number(rawRefundAmount);
           const refundCurrency = String(refundEntity.currency || '').trim().toUpperCase();
@@ -477,6 +493,11 @@ export const handleRazorpayWebhook = async (
               if (targetRefund?.order_id) {
                 targetOrder = await getAuthoritativeOrderById(targetRefund.order_id, db);
               }
+            }
+
+            // F-2b: Fallback to notes.order_id before payment ID lookup
+            if (!targetOrder && notesOrderId) {
+              targetOrder = await getAuthoritativeOrderById(notesOrderId, db);
             }
 
             // F-2: Fall back to payment ID if order not resolved by receipt
@@ -536,7 +557,7 @@ export const handleRazorpayWebhook = async (
               ? new Date(Number(refundEntity.created_at) * 1000).toISOString()
               : new Date().toISOString();
 
-            // F-1 & F-3: Pass targetOrder.machine_id and webhookFencing to authoritative reconciliation
+            // F-1 & F-3: Pass targetOrder.machine_id, idempotencyKey, and webhookFencing to authoritative reconciliation
             await reconcileAuthoritativeGatewayRefundOutcome(db, {
               orderId: targetOrder.id,
               razorpayRefundId: rpRefundId,
@@ -544,6 +565,7 @@ export const handleRazorpayWebhook = async (
               amount_paise: refundAmountPaise,
               currency: refundCurrency,
               refundId: receiptRefundId,
+              idempotencyKey: notesIdempotencyKey,
               processed_at: processedAt,
               notes: 'Settled via verified Razorpay refund.processed webhook',
               machineId: targetOrder.machine_id || null,
