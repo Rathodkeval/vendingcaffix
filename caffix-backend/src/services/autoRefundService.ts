@@ -70,7 +70,8 @@ export const MAX_AUTO_REFUND_QUEUED_EXPIRY_MINUTES = 1440; // 24 hours
 
 export type AutoRefundTriggerReason =
   | 'CONFIRMED_PRE_DISPENSE_FAILURE'
-  | 'STALE_QUEUED_EXPIRED';
+  | 'STALE_QUEUED_EXPIRED'
+  | 'INTERRUPTED_DISPENSE_TIMEOUT';
 
 export type AutoRefundSkipReason =
   | 'NOT_PAID'
@@ -574,8 +575,11 @@ export function evaluateAutoRefundEligibility(
       };
     }
 
-    // Strict explicit boolean false check: missing, null, true, or invalid values stay UNCERTAIN
-    if (order.command_transmitted === false) {
+    // Strict explicit boolean check:
+    // - command_transmitted === false -> confirmed pre-dispense failure
+    // - command_transmitted === true -> intentional customer-service interrupted-dispense timeout refund
+    // - missing / null / invalid -> stay UNCERTAIN without auto-refund
+    if (order.command_transmitted === false || order.command_transmitted === true) {
       const balance = calculateRemainingRefundableBalance(order);
       if (
         !balance.isExactCaptureKnown ||
@@ -596,12 +600,21 @@ export function evaluateAutoRefundEligibility(
           details: 'Order has no remaining refundable balance.'
         };
       }
+      if (order.command_transmitted === false) {
+        return {
+          eligible: true,
+          triggerReason: 'CONFIRMED_PRE_DISPENSE_FAILURE',
+          needsExpiryTransition: true,
+          isDispensingTimeout: true,
+          details: `DISPENSING order ${order.id} exceeded 5-minute timeout with command_transmitted=false.`
+        };
+      }
       return {
         eligible: true,
-        triggerReason: 'CONFIRMED_PRE_DISPENSE_FAILURE',
-        needsExpiryTransition: true,
+        triggerReason: 'INTERRUPTED_DISPENSE_TIMEOUT',
+        needsUncertainExpiryTransition: true,
         isDispensingTimeout: true,
-        details: `DISPENSING order ${order.id} exceeded 5-minute timeout with command_transmitted=false.`
+        details: `DISPENSING order ${order.id} exceeded 5-minute timeout with command_transmitted=true; expiring as UNCERTAIN and auto-refunding.`
       };
     }
 
@@ -610,7 +623,85 @@ export function evaluateAutoRefundEligibility(
       skipReason: 'UNCERTAIN_DISPENSE_OUTCOME',
       needsUncertainExpiryTransition: true,
       isDispensingTimeout: true,
-      details: `DISPENSING order ${order.id} exceeded 5-minute timeout with transmitted or unverified command; permanently expiring as UNCERTAIN without auto-refund.`
+      details: `DISPENSING order ${order.id} exceeded 5-minute timeout with unverified command_transmitted; permanently expiring as UNCERTAIN without auto-refund.`
+    };
+  }
+
+  // Narrowly scoped interrupted-dispensing policy for already-EXPIRED orders
+  if (
+    dispenseStatus === 'EXPIRED' &&
+    order.command_transmitted === true &&
+    dispenseOutcome === 'UNCERTAIN' &&
+    failureStage === 'DURING_DISPENSE' &&
+    String(order.failure_reason || '').trim().toUpperCase() === 'DISPENSING_TIMEOUT_UNCERTAIN_5M' &&
+    order.dispensed !== true &&
+    !order.dispensed_at
+  ) {
+    const startedMs = order.dispense_started_at ? Date.parse(String(order.dispense_started_at)) : NaN;
+    const explicitDispenseExpiresMs = order.dispense_expires_at
+      ? Date.parse(String(order.dispense_expires_at))
+      : NaN;
+    const alignedDispenseExpires =
+      !Number.isNaN(explicitDispenseExpiresMs) &&
+      (Number.isNaN(startedMs) || explicitDispenseExpiresMs >= startedMs);
+    const hasElapsedTimeout =
+      alignedDispenseExpires && dispensingTimeoutMs === resolveAutoRefundDispensingTimeoutMs()
+        ? nowMs >= explicitDispenseExpiresMs
+        : !Number.isNaN(startedMs) && nowMs - startedMs >= dispensingTimeoutMs;
+
+    if (!hasElapsedTimeout) {
+      return {
+        eligible: false,
+        skipReason: 'UNCERTAIN_DISPENSE_IN_PROGRESS',
+        details: 'Expired interrupted-dispense order has not yet passed its 5-minute dispensing timeout window.'
+      };
+    }
+
+    const totalRefunded = Number(order.total_refunded_amount_paise || 0);
+    const pendingRefund = Number(order.pending_refund_amount_paise || 0);
+    const refundStatus = String(order.refund_status || 'NONE').toUpperCase();
+    if (
+      totalRefunded > 0 ||
+      pendingRefund > 0 ||
+      refundStatus === 'FULL' ||
+      refundStatus === 'PENDING' ||
+      refundStatus === 'PARTIAL' ||
+      refundStatus === 'FAILED'
+    ) {
+      return {
+        eligible: false,
+        skipReason: 'ALREADY_REFUNDED_OR_PENDING',
+        details: `Order already has refund activity (status=${refundStatus}, refunded=${totalRefunded}, pending=${pendingRefund}).`
+      };
+    }
+
+    const balance = calculateRemainingRefundableBalance(order);
+    if (
+      !balance.isExactCaptureKnown ||
+      order.captured_amount_paise === null ||
+      order.captured_amount_paise === undefined ||
+      !order.razorpay_payment_id
+    ) {
+      return {
+        eligible: false,
+        skipReason: 'UNVERIFIED_PAYMENT',
+        details: 'Exact captured payment amount or razorpay_payment_id is missing.'
+      };
+    }
+    if (balance.remainingRefundablePaise <= 0) {
+      return {
+        eligible: false,
+        skipReason: 'NO_REFUNDABLE_BALANCE',
+        details: 'Order has no remaining refundable balance.'
+      };
+    }
+
+    return {
+      eligible: true,
+      triggerReason: 'INTERRUPTED_DISPENSE_TIMEOUT',
+      needsExpiryTransition: false,
+      isDispensingTimeout: true,
+      details: `Order ${order.id} confirmed interrupted dispensing timeout (EXPIRED/UNCERTAIN/DURING_DISPENSE/DISPENSING_TIMEOUT_UNCERTAIN_5M).`
     };
   }
 
@@ -798,7 +889,7 @@ async function lockAndVerifyOrderForAutoRefund(
         };
         tx.set(orderRef, updates, { merge: true });
         return {
-          proceed: false,
+          proceed: Boolean(check.eligible),
           order: { ...liveOrder, ...updates },
           eligibility: check,
           didExpireQueued: false,
@@ -895,7 +986,7 @@ async function lockAndVerifyOrderForAutoRefund(
     };
     updateSyncedFirebaseOrder(orderId, merged);
     return {
-      proceed: false,
+      proceed: Boolean(check.eligible),
       order: merged,
       eligibility: check,
       didExpireQueued: false,
@@ -995,6 +1086,8 @@ export async function processAutoRefundForOrder(
   const reason =
     triggerReason === 'STALE_QUEUED_EXPIRED'
       ? 'auto_refund_queued_order_expired'
+      : triggerReason === 'INTERRUPTED_DISPENSE_TIMEOUT'
+      ? 'auto_refund_interrupted_dispense_timeout'
       : 'auto_refund_dispense_failed_pre_dispense';
 
   const execRes = await executeOrderRefundTransaction(db, {
