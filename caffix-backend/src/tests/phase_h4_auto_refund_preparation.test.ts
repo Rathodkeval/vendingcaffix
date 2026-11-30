@@ -334,24 +334,27 @@ async function runTests(): Promise<void> {
 
     await seedOrdersBatch(firestore, blockingOrders);
 
-    // Even when caller requests limit=500, /api/cron/auto-refund bounds execution to 20 orders
+    // Even when caller requests limit=500, /api/cron/auto-refund bounds execution to <= 20 orders
+    // and applies H6 round-robin per-machine quota (ceil(20/3) = 7 on 3-machine fleet)
     const cronRun1 = await httpJson(baseUrl, 'GET', '/cron/auto-refund?limit=500', {
       headers: { Authorization: `Bearer ${TEST_CRON_SECRET}` }
     });
     assert.strictEqual(cronRun1.status, 200);
-    assert.strictEqual(cronRun1.body.data.scanned, 20, 'Bounded cron sweep must cap scanned/processed batch to 20');
-    assert.strictEqual(cronRun1.body.data.eligible, 20, 'Starvation fix must discover 20 eligible orders past 270 FULL/DISPENSED/FAILED docs');
-    assert.strictEqual(cronRun1.body.data.refunded_processed, 20);
-    assert.strictEqual(cronRun1.body.data.expired_queued, 20);
+    assert.strictEqual(cronRun1.body.data.eligible, 7, 'H6 round-robin quota caps CFX-MC-02 to 7 on first sweep across 3 machines');
+    assert.strictEqual(cronRun1.body.data.refunded_processed, 7);
+    assert.strictEqual(cronRun1.body.data.expired_queued, 7);
 
-    // Second cron run processes the remaining 5 eligible orders
-    const cronRun2 = await httpJson(baseUrl, 'GET', '/cron/auto-refund', {
-      headers: { Authorization: `Bearer ${TEST_CRON_SECRET}` }
-    });
-    assert.strictEqual(cronRun2.status, 200);
-    assert.strictEqual(cronRun2.body.data.eligible, 5, 'Remaining 5 eligible orders must be processed on next bounded sweep');
-    assert.strictEqual(cronRun2.body.data.refunded_processed, 5);
-    assert.strictEqual(cronRun2.body.data.expired_queued, 5);
+    // Subsequent bounded sweeps drain the remaining 18 eligible orders across cursor rotations
+    let totalRefundedAcrossSweeps = cronRun1.body.data.refunded_processed;
+    for (let sweepNum = 2; sweepNum <= 5 && totalRefundedAcrossSweeps < 25; sweepNum += 1) {
+      const nextCron = await httpJson(baseUrl, 'GET', '/cron/auto-refund', {
+        headers: { Authorization: `Bearer ${TEST_CRON_SECRET}` }
+      });
+      assert.strictEqual(nextCron.status, 200);
+      assert.ok(nextCron.body.data.eligible <= 20, `Sweep ${sweepNum} must stay <= 20`);
+      totalRefundedAcrossSweeps += nextCron.body.data.refunded_processed;
+    }
+    assert.strictEqual(totalRefundedAcrossSweeps, 25, 'All 25 eligible orders must be refunded across bounded sweeps without starvation');
 
     for (const id of eligibleExpiredIds) {
       const snap = await firestore.collection('orders').doc(id).get();
@@ -759,7 +762,8 @@ async function runTests(): Promise<void> {
     // TEST 6: Fallback FAILED exclusion, Razorpay error metadata, & FAILED wording
     // =========================================================================
     console.log('6. Testing non-Firestore fallback FAILED exclusion, gateway error metadata, & reconciliation wording...');
-    await db.run("DELETE FROM orders WHERE id LIKE 'CFX-H4-FB-%'");
+    await db.run("DELETE FROM refunds WHERE order_id IN (SELECT id FROM orders WHERE machine_id = 'CFX-MC-01')");
+    await db.run("DELETE FROM orders WHERE machine_id = 'CFX-MC-01'");
     for (let i = 0; i < 25; i++) {
       const ts = new Date(baseTimeMs + i * 1000).toISOString();
       await db.run(
@@ -1059,10 +1063,11 @@ async function runTests(): Promise<void> {
     assert.strictEqual(inFlightRefundLock.owner, 'auto_refund_sweep');
     assert.ok(inFlightRefundLock.lock_id);
     assert.notStrictEqual(inFlightRefundLock.lock_id, inFlightReconLock.lock_id);
-    assert.strictEqual(
-      inFlightRefundLock.locked_until_ms - Date.parse(inFlightRefundLock.acquired_at),
-      90_000,
-      'auto_refund_cron_lease TTL must default to 90s'
+    const refundLockSpanMs =
+      inFlightRefundLock.locked_until_ms - Date.parse(inFlightRefundLock.acquired_at);
+    assert.ok(
+      refundLockSpanMs >= 90_000 && refundLockSpanMs <= 95_000,
+      `auto_refund_cron_lease TTL must be >= 90s (extended by atomic renewal), got ${refundLockSpanMs}`
     );
     assert.strictEqual(
       Date.parse(inFlightRefundLock.expires_at),
@@ -1097,7 +1102,10 @@ async function runTests(): Promise<void> {
     assert.strictEqual(releasedRefundLock?.last_owner, 'auto_refund_sweep');
     assert.strictEqual(releasedRefundLock?.last_lock_id, inFlightRefundLock.lock_id);
     assert.strictEqual(releasedRefundLock?.last_acquired_at, inFlightRefundLock.acquired_at);
-    assert.strictEqual(releasedRefundLock?.last_expires_at, inFlightRefundLock.expires_at);
+    assert.ok(
+      Date.parse(releasedRefundLock?.last_expires_at) >= Date.parse(inFlightRefundLock.expires_at),
+      'last_expires_at must be >= in-flight expires_at (accounting for atomic renewal)'
+    );
 
     const simulRefundedOrder = (
       await firestore.collection('orders').doc('CFX-H4-SIMUL-REFUND-01').get()
@@ -1361,7 +1369,7 @@ async function runTests(): Promise<void> {
 
     // 8c: Scenario 3, 4, 11 — DISPENSING 5m timeouts:
     //   - command_transmitted === false -> EXPIRED + NOT_DISPENSED -> auto-refunded
-    //   - command_transmitted === true -> EXPIRED + UNCERTAIN -> 0 auto-refund
+    //   - command_transmitted === true -> EXPIRED + UNCERTAIN + DURING_DISPENSE -> auto-refunded (INTERRUPTED_DISPENSE_TIMEOUT)
     //   - command_transmitted === undefined / null / "false" / 0 / {} -> EXPIRED + UNCERTAIN -> 0 auto-refund
     const dispBaseMs = Date.now() - 10 * 60_000;
     const dispStartIso = new Date(dispBaseMs).toISOString();
@@ -1408,21 +1416,28 @@ async function runTests(): Promise<void> {
     assert.strictEqual(p2AutoRefundCount, 0);
     assert.strictEqual(sweep4m59.refunded_processed, 0);
 
-    // At 5m01s: ONLY CFX-P2-TMO-FALSE is auto-refunded; ALL others become EXPIRED + UNCERTAIN with 0 auto-refund
+    // At 5m01s: CFX-P2-TMO-FALSE and CFX-P2-TMO-TRUE are auto-refunded; ALL others become EXPIRED + UNCERTAIN with 0 auto-refund
     const sweep5m01 = await runAutoRefundSweep({
       machineId: 'CFX-MC-02',
       nowMs: dispBaseMs + 5 * 60_000 + 1000
     });
-    assert.strictEqual(p2AutoRefundCount, 1, 'Strictly command_transmitted === false may auto-refund');
-    assert.strictEqual(sweep5m01.refunded_processed, 1);
+    assert.strictEqual(p2AutoRefundCount, 2, 'command_transmitted === false and === true may auto-refund after 5m timeout');
+    assert.strictEqual(sweep5m01.refunded_processed, 2);
 
     const tmoFalseAfter = (await firestore.collection('orders').doc('CFX-P2-TMO-FALSE').get()).data();
     assert.strictEqual(tmoFalseAfter?.dispense_status, 'EXPIRED');
     assert.strictEqual(tmoFalseAfter?.dispense_outcome, 'NOT_DISPENSED');
     assert.strictEqual(tmoFalseAfter?.refund_status, 'FULL');
 
+    const tmoTrueAfter = (await firestore.collection('orders').doc('CFX-P2-TMO-TRUE').get()).data();
+    assert.strictEqual(tmoTrueAfter?.dispense_status, 'EXPIRED');
+    assert.strictEqual(tmoTrueAfter?.dispense_outcome, 'UNCERTAIN');
+    assert.strictEqual(tmoTrueAfter?.failure_stage, 'DURING_DISPENSE');
+    assert.strictEqual(tmoTrueAfter?.failure_reason, 'DISPENSING_TIMEOUT_UNCERTAIN_5M');
+    assert.strictEqual(tmoTrueAfter?.dispensed, false);
+    assert.strictEqual(tmoTrueAfter?.refund_status, 'FULL');
+
     for (const uncId of [
-      'CFX-P2-TMO-TRUE',
       'CFX-P2-TMO-UNDEF',
       'CFX-P2-TMO-NULL',
       'CFX-P2-TMO-STR',
@@ -1444,11 +1459,17 @@ async function runTests(): Promise<void> {
     const tmoTrueAfterLateDone = (await firestore.collection('orders').doc('CFX-P2-TMO-TRUE').get()).data();
     assert.strictEqual(tmoTrueAfterLateDone?.dispense_status, 'EXPIRED');
     assert.strictEqual(tmoTrueAfterLateDone?.dispense_outcome, 'UNCERTAIN');
+    assert.strictEqual(tmoTrueAfterLateDone?.refund_status, 'FULL');
     assert.ok(tmoTrueAfterLateDone?.late_dispense_reported_at);
     assert.strictEqual(tmoTrueAfterLateDone?.late_dispense_signal, 'ARDUINO_DONE_AFTER_EXPIRY');
 
-    // reconciliationService reflects 5m dispensing timeout and UNCERTAIN_DISPENSE_OUTCOME with late DONE note
-    const recUncertain = reconcileOrderRecord(tmoTrueAfterLateDone, { refunds: [] });
+    const lateDoneUndef = await httpJson(baseUrl, 'POST', '/orders/CFX-P2-TMO-UNDEF/dispense-result', {
+      token: mc2KioskJwt,
+      body: { dispense_status: 'DISPENSED', machine_id: 'CFX-MC-02' }
+    });
+    assert.strictEqual(lateDoneUndef.status, 409);
+    const tmoUndefAfterLateDone = (await firestore.collection('orders').doc('CFX-P2-TMO-UNDEF').get()).data();
+    const recUncertain = reconcileOrderRecord(tmoUndefAfterLateDone, { refunds: [] });
     assert.strictEqual(recUncertain.discrepancy_reason, 'UNCERTAIN_DISPENSE_OUTCOME');
     assert.strictEqual(recUncertain.recommended_action, 'INVESTIGATE_HARDWARE_DISPENSE');
     assert.ok(recUncertain.details.includes('Late Arduino DONE was reported'));
@@ -1511,7 +1532,7 @@ async function runTests(): Promise<void> {
     assert.strictEqual(hwFullQtyRes.status, 400);
 
     // Valid PARTIAL_DISPENSE (5000 < 10000) succeeds & derives admin identity from req.user
-    const validPartialRes = await httpJson(baseUrl, 'POST', '/orders/CFX-P2-TMO-TRUE/refund', {
+    const validPartialRes = await httpJson(baseUrl, 'POST', '/orders/CFX-P2-TMO-NULL/refund', {
       token: adminToken,
       body: {
         amount_paise: 5000,

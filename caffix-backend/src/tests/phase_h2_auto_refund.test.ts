@@ -26,6 +26,9 @@ process.env.VERCEL = '1';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const app = require('../index').default;
 delete process.env.VERCEL;
+// Isolate tests from .env Razorpay credentials so POST /api/orders/create never calls live Razorpay
+process.env.RAZORPAY_KEY_ID = 'rzp_test_mock_id';
+process.env.RAZORPAY_KEY_SECRET = 'mock_razorpay_secret_for_tests';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const {
   resetFirestoreSeedStateForTesting,
@@ -387,6 +390,42 @@ async function runTests() {
     assert.strictEqual(manualRes.body.data.order.total_refunded_amount_paise, 5000);
     console.log('   PASS: DISPENSING/uncertain never auto-refunded; manual refund preserved.');
 
+    // 3b. Interrupted DISPENSING (command_transmitted=true) after 5m timeout -> EXPIRED+UNCERTAIN+DURING_DISPENSE + auto-refund
+    console.log('3b. Testing interrupted DISPENSING (command_transmitted=true) 5m timeout auto-refund...');
+    const intStartIso = new Date(nowMs - 6 * 60_000).toISOString();
+    const intExpIso = new Date(nowMs - 1 * 60_000).toISOString();
+    await seedPaidOrder(firestore, {
+      id: 'CFX-H2-INT-TIMEOUT',
+      machine_id: 'CFX-MC-01',
+      product_id: 1,
+      amount: 100,
+      captured_amount_paise: 10000,
+      status: 'PAID',
+      dispense_status: 'DISPENSING',
+      dispensed: false,
+      command_transmitted: true,
+      dispense_started_at: intStartIso,
+      dispense_expires_at: intExpIso,
+      refund_status: 'NONE',
+      total_refunded_amount_paise: 0,
+      pending_refund_amount_paise: 0,
+      razorpay_order_id: 'order_h2_int_tmo',
+      razorpay_payment_id: 'pay_h2_int_tmo',
+      created_at: intStartIso,
+      updated_at: intStartIso
+    });
+    const intRes = await processAutoRefundForOrder(db, 'CFX-H2-INT-TIMEOUT', { nowMs });
+    assert.strictEqual(intRes.status, 'refunded');
+    const intAfter = await getAuthoritativeOrderById('CFX-H2-INT-TIMEOUT', db);
+    assert.strictEqual(intAfter?.dispense_status, 'EXPIRED');
+    assert.strictEqual(intAfter?.dispense_outcome, 'UNCERTAIN');
+    assert.strictEqual(intAfter?.failure_stage, 'DURING_DISPENSE');
+    assert.strictEqual(intAfter?.failure_reason, 'DISPENSING_TIMEOUT_UNCERTAIN_5M');
+    assert.strictEqual(intAfter?.dispensed, false);
+    assert.strictEqual(intAfter?.refund_status, 'FULL');
+    assert.strictEqual(intAfter?.total_refunded_amount_paise, 10000);
+    console.log('   PASS: Interrupted DISPENSING 5m timeout auto-refunded.');
+
     // 4. Stale QUEUED Expiry, Successful DISPENSED, Unverified Capture & Cron Sweep
     console.log('4. Testing stale QUEUED expiry sweep, DISPENSED exclusion, & unverified capture guard...');
     await seedPaidOrder(firestore, {
@@ -505,10 +544,14 @@ async function runTests() {
     const sweepData = cronSweepRes.body.data;
     assert.strictEqual(sweepData.expired_queued, 1);
     assert.strictEqual(sweepData.refunded_processed, 1);
-    assert.strictEqual(sweepData.skipped_dispensed, 1);
+    // H6 targeted query excludes DISPENSED at the Firestore index level so they never consume scan budget
+    assert.strictEqual(sweepData.skipped_dispensed, 0);
     assert.strictEqual(sweepData.skipped_uncertain, 1);
     assert.strictEqual(sweepData.skipped_unverified, 1);
     assert.strictEqual(sweepData.skipped_not_expired, 3); // CFX-H2-FRESH, MC02, MC03
+    const dispensedStillUntouched = await getAuthoritativeOrderById('CFX-H2-DISPENSED', db);
+    assert.strictEqual(dispensedStillUntouched?.dispense_status, 'DISPENSED');
+    assert.strictEqual(dispensedStillUntouched?.refund_status, 'NONE');
 
     // Expired/refunded CFX-H2-STALE cannot be claimed/dispensed afterwards!
     const lateClaim = await api(

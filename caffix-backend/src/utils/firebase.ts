@@ -2705,8 +2705,8 @@ function isPaidOrderActionableForAutoRefund(order: any): boolean {
   const pendingPaise = Number(order.pending_refund_amount_paise ?? 0);
 
   if (status !== 'PAID') return false;
-  if (!dispenseStatus) return false;
   if (pendingPaise > 0) return true;
+  if (!dispenseStatus) return false;
   if (refundStatus === 'FULL' || refundStatus === 'PARTIAL' || refundStatus === 'FAILED') return false;
   if (order.dispensed === true || dispenseStatus === 'DISPENSED') return false;
   if (dispenseOutcome === 'UNCERTAIN' || dispenseStatus === 'CLAIMING') return false;
