@@ -3,6 +3,7 @@ import { MapPin, Clock, Wrench, PlayCircle, Sliders, Tag, Users } from 'lucide-r
 import {
   ConnectionBadge,
   ModeBadge,
+  CupStockBadge,
   ConfirmModal
 } from '../components/StatusBadges';
 import { formatDateTime, formatRelativeHeartbeat } from '../utils/formatters';
@@ -94,6 +95,7 @@ export default function MachinesPage({
                     <div className="flex flex-col items-end gap-2">
                       <ConnectionBadge status={m.connection_status} />
                       <ModeBadge mode={m.desired_mode} />
+                      <CupStockBadge status={m.cup_stock_status} />
                     </div>
                   </div>
 

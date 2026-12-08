@@ -136,12 +136,21 @@ order_state_lock = threading.Lock()
 
 arduino_reconnect_event = threading.Event()
 heartbeat_stop_event = threading.Event()
+cup_stock_sync_event = threading.Event()
 heartbeat_thread = None
 heartbeat_token_lock = threading.Lock()
 _heartbeat_jwt_cache = {
     "token": None,
     "machine_id": None,
     "fetched_at": 0.0,
+}
+
+CUP_STOCK_EVENT_AVAILABLE = "EVENT:CUP_STOCK_AVAILABLE"
+CUP_STOCK_EVENT_EMPTY = "EVENT:CUP_STOCK_EMPTY"
+cup_stock_lock = threading.Lock()
+_cup_stock_state = {
+    "status": "UNKNOWN",
+    "updated_at": None,
 }
 
 DEFAULT_POSIX_STATE_DIR = "/var/lib/caffix"
@@ -747,6 +756,57 @@ def close_serial():
 # READ SERIAL LINES
 # =====================================================
 
+def get_cup_stock_state():
+    with cup_stock_lock:
+        return dict(_cup_stock_state)
+
+
+def process_arduino_serial_line(line):
+    normalized = str(line or "").strip()
+    if normalized == CUP_STOCK_EVENT_AVAILABLE:
+        next_status = "AVAILABLE"
+    elif normalized == CUP_STOCK_EVENT_EMPTY:
+        next_status = "EMPTY"
+    else:
+        return False
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with cup_stock_lock:
+        prev_status = _cup_stock_state.get("status", "UNKNOWN")
+        _cup_stock_state["status"] = next_status
+        _cup_stock_state["updated_at"] = now_iso
+
+    if prev_status != next_status:
+        print(f"[Cup Stock] Sensor event: {prev_status} -> {next_status}")
+        cup_stock_sync_event.set()
+    return True
+
+
+def drain_idle_arduino_serial_events(max_lines=20):
+    if not arduino_lock.acquire(blocking=False):
+        return 0
+    processed = 0
+    try:
+        if arduino is None or not getattr(arduino, "is_open", False):
+            return 0
+        for _ in range(max_lines):
+            waiting = getattr(arduino, "in_waiting", 0)
+            if not waiting or waiting <= 0:
+                break
+            raw = arduino.readline()
+            if not raw:
+                break
+            line = raw.decode(errors="ignore").strip()
+            if line:
+                process_arduino_serial_line(line)
+                processed += 1
+    except Exception:
+        pass
+    finally:
+        arduino_lock.release()
+    return processed
+
+
 def read_serial_lines(ser, duration=1.5, stop_on=None):
     lines = []
 
@@ -762,6 +822,7 @@ def read_serial_lines(ser, duration=1.5, stop_on=None):
                 ).strip()
 
                 if line:
+                    process_arduino_serial_line(line)
                     lines.append(line)
                     if stop_on and line in stop_on:
                         break
@@ -1413,9 +1474,19 @@ def get_valid_kiosk_jwt(
 def _post_heartbeat_request(base_url, target_machine_id, jwt_token, timeout):
     resolved_timeout = HEARTBEAT_HTTP_TIMEOUT_SECONDS if timeout is None else timeout
     url = f"{base_url}/machines/{urllib.parse.quote(target_machine_id, safe='')}/heartbeat"
+    cup_stock = get_cup_stock_state()
+    if cup_stock.get("status") in ("AVAILABLE", "EMPTY"):
+        payload = json.dumps(
+            {
+                "cup_stock_status": cup_stock["status"],
+                "cup_stock_updated_at": cup_stock.get("updated_at"),
+            }
+        ).encode("utf-8")
+    else:
+        payload = b"{}"
     req = urllib.request.Request(
         url,
-        data=b"{}",
+        data=payload,
         headers={
             "Authorization": f"Bearer {jwt_token}",
             "Content-Type": "application/json",
@@ -1558,8 +1629,16 @@ def heartbeat_loop(
                     f"{type(err).__name__} (failures={consecutive_failures})"
                 )
 
-        if stop_event.wait(resolved_interval):
-            break
+        deadline = time.monotonic() + resolved_interval
+        while not stop_event.is_set():
+            if cup_stock_sync_event.is_set():
+                cup_stock_sync_event.clear()
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if stop_event.wait(min(0.25, remaining)):
+                break
 
 
 def start_heartbeat_thread(
@@ -3356,6 +3435,8 @@ def main():
                 or not _arduino_responsive
             ):
                 reconcile_arduino_connection_once()
+            else:
+                drain_idle_arduino_serial_events()
             time.sleep(1)
 
     except (KeyboardInterrupt, SystemExit):

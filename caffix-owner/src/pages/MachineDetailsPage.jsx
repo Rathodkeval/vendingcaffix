@@ -11,6 +11,7 @@ import {
 import {
   ConnectionBadge,
   ModeBadge,
+  CupStockBadge,
   ConfirmModal
 } from '../components/StatusBadges';
 import { formatINR, formatDateTime, formatRelativeHeartbeat } from '../utils/formatters';
@@ -147,6 +148,18 @@ export default function MachineDetailsPage({
                 {formatDateTime(activeMachine.last_seen)}
               </span>
             </div>
+            <div className="flex items-center justify-between pt-1 border-t border-[#EED9C4]/70">
+              <span className="text-slate-500">Cup Dispenser Stock:</span>
+              <CupStockBadge status={activeMachine.cup_stock_status} size="sm" />
+            </div>
+            {activeMachine.cup_stock_updated_at && (
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">Cup Stock Updated:</span>
+                <span className="font-mono text-slate-700">
+                  {formatDateTime(activeMachine.cup_stock_updated_at)}
+                </span>
+              </div>
+            )}
           </div>
         </div>
 

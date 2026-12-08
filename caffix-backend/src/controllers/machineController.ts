@@ -15,6 +15,7 @@ import {
   getAuthoritativeMachineProduct,
   getAuthoritativeUserById,
   normalizeDesiredMode,
+  normalizeCupStockStatus,
   desiredModeToLegacyStatus,
   computeConnectionStatus,
   isFirestoreActive,
@@ -50,7 +51,9 @@ export const getMachines = async (
       connection_status: m.connection_status,
       status: m.status,
       last_seen: m.last_seen,
-      owner_id: m.owner_id ?? null
+      owner_id: m.owner_id ?? null,
+      cup_stock_status: normalizeCupStockStatus(m.cup_stock_status),
+      cup_stock_updated_at: m.cup_stock_updated_at ?? null
     }));
     res.status(200).json({
       status: 'success',
@@ -80,7 +83,9 @@ export const getMachineById = async (
         status: machine.status,
         maintenance: machine.desired_mode === 'MAINTENANCE',
         last_seen: machine.last_seen,
-        owner_id: machine.owner_id ?? null
+        owner_id: machine.owner_id ?? null,
+        cup_stock_status: normalizeCupStockStatus(machine.cup_stock_status),
+        cup_stock_updated_at: machine.cup_stock_updated_at ?? null
       }
     });
   } catch (error) {
@@ -295,12 +300,34 @@ export const recordMachineHeartbeat = async (
     const machine = await assertMachineOwnershipOrAdmin(req.user, id);
 
     const nowIso = new Date().toISOString();
+    const rawCupStock = req.body?.cup_stock_status;
+    const parsedCupStock =
+      rawCupStock !== undefined ? normalizeCupStockStatus(rawCupStock) : undefined;
+    const hasReportedCupStock =
+      parsedCupStock === 'AVAILABLE' || parsedCupStock === 'EMPTY';
+    const cupStockUpdatedAt = hasReportedCupStock
+      ? (typeof req.body?.cup_stock_updated_at === 'string' && req.body.cup_stock_updated_at.trim()) ||
+        nowIso
+      : undefined;
 
-    // Update ONLY last_seen in local DB; NEVER overwrite desired_mode or status
-    await db.run('UPDATE machines SET last_seen = ? WHERE id = ?', [nowIso, id]);
+    // Update ONLY last_seen (and cup_stock_* if reported) in local DB; NEVER overwrite desired_mode or status
+    if (hasReportedCupStock) {
+      await db.run(
+        'UPDATE machines SET last_seen = ?, cup_stock_status = ?, cup_stock_updated_at = ? WHERE id = ?',
+        [nowIso, parsedCupStock, cupStockUpdatedAt, id]
+      );
+    } else {
+      await db.run('UPDATE machines SET last_seen = ? WHERE id = ?', [nowIso, id]);
+    }
 
-    // Targeted partial write to Firestore: updates last_seen ONLY, preserving desired_mode
-    await updateMachineHeartbeatInFirebase(id, nowIso);
+    // Targeted partial write to Firestore: updates last_seen (and cup_stock_* if reported), preserving desired_mode
+    await updateMachineHeartbeatInFirebase(
+      id,
+      nowIso,
+      hasReportedCupStock
+        ? { status: parsedCupStock, updatedAt: cupStockUpdatedAt }
+        : undefined
+    );
 
     res.status(200).json({
       status: 'success',
@@ -309,7 +336,13 @@ export const recordMachineHeartbeat = async (
         desired_mode: machine.desired_mode,
         connection_status: 'ONLINE',
         status: machine.status,
-        last_seen: nowIso
+        last_seen: nowIso,
+        cup_stock_status: hasReportedCupStock
+          ? parsedCupStock
+          : normalizeCupStockStatus(machine.cup_stock_status),
+        cup_stock_updated_at: hasReportedCupStock
+          ? cupStockUpdatedAt
+          : machine.cup_stock_updated_at ?? null
       }
     });
   } catch (error) {
@@ -344,7 +377,9 @@ export const getMachineStatus = async (
         connection_status: machine.connection_status,
         status: machine.status,
         maintenance: machine.desired_mode === 'MAINTENANCE',
-        last_seen: machine.last_seen
+        last_seen: machine.last_seen,
+        cup_stock_status: normalizeCupStockStatus(machine.cup_stock_status),
+        cup_stock_updated_at: machine.cup_stock_updated_at ?? null
       }
     });
   } catch (error) {

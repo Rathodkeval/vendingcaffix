@@ -921,22 +921,45 @@ export async function updateMachineDesiredModeInFirebase(
   }
 }
 
+export type CupStockStatus = 'AVAILABLE' | 'EMPTY' | 'UNKNOWN';
+
+export function normalizeCupStockStatus(raw: unknown): CupStockStatus {
+  const val = String(raw ?? '').trim().toUpperCase();
+  if (val === 'AVAILABLE' || val === 'EMPTY') {
+    return val;
+  }
+  return 'UNKNOWN';
+}
+
 /**
- * Targeted partial update for Raspberry Pi heartbeat (`last_seen` ONLY).
+ * Targeted partial update for Raspberry Pi heartbeat (`last_seen`, plus optional cup stock telemetry).
  * Strictly preserves `desired_mode`, `status`, `owner_id`, `estimated_inventory`, and `products`.
  */
 export async function updateMachineHeartbeatInFirebase(
   machineId: string,
-  lastSeenIso: string = new Date().toISOString()
+  lastSeenIso: string = new Date().toISOString(),
+  cupStock?: { status?: CupStockStatus; updatedAt?: string }
 ): Promise<void> {
   if (!machineId) return;
   ensureFirebaseReady();
+
+  const hasValidCupStock =
+    cupStock?.status === 'AVAILABLE' || cupStock?.status === 'EMPTY';
+  const cupStockUpdatedAt = hasValidCupStock
+    ? (cupStock?.updatedAt && String(cupStock.updatedAt).trim()) || lastSeenIso
+    : undefined;
 
   const existingLocal = syncedMachinesStore.get(machineId) || { id: machineId };
   syncedMachinesStore.set(machineId, {
     ...existingLocal,
     id: machineId,
-    last_seen: lastSeenIso
+    last_seen: lastSeenIso,
+    ...(hasValidCupStock
+      ? {
+          cup_stock_status: cupStock!.status,
+          cup_stock_updated_at: cupStockUpdatedAt
+        }
+      : {})
   });
 
   if (!firestore) {
@@ -947,7 +970,13 @@ export async function updateMachineHeartbeatInFirebase(
     await firestore.collection('machines').doc(machineId).set(
       {
         id: machineId,
-        last_seen: lastSeenIso
+        last_seen: lastSeenIso,
+        ...(hasValidCupStock
+          ? {
+              cup_stock_status: cupStock!.status,
+              cup_stock_updated_at: cupStockUpdatedAt
+            }
+          : {})
       },
       { merge: true }
     );
@@ -1461,10 +1490,20 @@ export async function getAuthoritativeMachineState(
   const resolvedUpdatedAt =
     remoteMachine?.updated_at || localMachine?.updated_at || new Date().toISOString();
 
+  const resolvedCupStockStatus: CupStockStatus =
+    remoteMachine?.cup_stock_status !== undefined
+      ? normalizeCupStockStatus(remoteMachine.cup_stock_status)
+      : normalizeCupStockStatus(localMachine?.cup_stock_status);
+
+  const resolvedCupStockUpdatedAt: string | null =
+    (remoteMachine?.cup_stock_updated_at && String(remoteMachine.cup_stock_updated_at).trim()) ||
+    (localMachine?.cup_stock_updated_at && String(localMachine.cup_stock_updated_at).trim()) ||
+    null;
+
   // Hydrate local DB cache from authoritative state
   if (!localMachine) {
     await db.run(
-      'INSERT INTO machines (id, machine_name, location, status, last_seen, kiosk_token, desired_mode, owner_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO machines (id, machine_name, location, status, last_seen, kiosk_token, desired_mode, owner_id, cup_stock_status, cup_stock_updated_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         machineId,
         resolvedMachineName,
@@ -1474,12 +1513,14 @@ export async function getAuthoritativeMachineState(
         resolvedKioskToken,
         resolvedDesiredMode,
         resolvedOwnerId,
+        resolvedCupStockStatus,
+        resolvedCupStockUpdatedAt,
         resolvedUpdatedAt
       ]
     );
   } else {
     await db.run(
-      'UPDATE machines SET machine_name = ?, location = ?, desired_mode = ?, status = ?, last_seen = ?, kiosk_token = ?, owner_id = ?, updated_at = ? WHERE id = ?',
+      'UPDATE machines SET machine_name = ?, location = ?, desired_mode = ?, status = ?, last_seen = ?, kiosk_token = ?, owner_id = ?, cup_stock_status = ?, cup_stock_updated_at = ?, updated_at = ? WHERE id = ?',
       [
         resolvedMachineName,
         resolvedLocation,
@@ -1488,6 +1529,8 @@ export async function getAuthoritativeMachineState(
         resolvedLastSeen || '',
         resolvedKioskToken,
         resolvedOwnerId,
+        resolvedCupStockStatus,
+        resolvedCupStockUpdatedAt,
         resolvedUpdatedAt,
         machineId
       ]
@@ -1507,6 +1550,8 @@ export async function getAuthoritativeMachineState(
     last_seen: resolvedLastSeen,
     kiosk_token: resolvedKioskToken,
     owner_id: resolvedOwnerId,
+    cup_stock_status: resolvedCupStockStatus,
+    cup_stock_updated_at: resolvedCupStockUpdatedAt,
     updated_at: resolvedUpdatedAt
   };
 

@@ -1222,6 +1222,8 @@ export async function initDB(): Promise<any> {
       last_seen TEXT,
       kiosk_token TEXT,
       owner_id TEXT,
+      cup_stock_status TEXT,
+      cup_stock_updated_at TEXT,
       updated_at TEXT
     )
   `);
@@ -1241,6 +1243,12 @@ export async function initDB(): Promise<any> {
     }
     if (!machTableInfo.some((col: any) => col.name === 'updated_at')) {
       await db.exec('ALTER TABLE machines ADD COLUMN updated_at TEXT;');
+    }
+    if (!machTableInfo.some((col: any) => col.name === 'cup_stock_status')) {
+      await db.exec('ALTER TABLE machines ADD COLUMN cup_stock_status TEXT;');
+    }
+    if (!machTableInfo.some((col: any) => col.name === 'cup_stock_updated_at')) {
+      await db.exec('ALTER TABLE machines ADD COLUMN cup_stock_updated_at TEXT;');
     }
   } catch (err) {
     console.error('Database migration check for machines failed:', err);

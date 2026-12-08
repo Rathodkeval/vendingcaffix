@@ -50,7 +50,13 @@ const updateStatusSchema = z.object({
 const heartbeatSchema = z.object({
   params: z.object({
     id: z.string()
-  })
+  }),
+  body: z
+    .object({
+      cup_stock_status: z.enum(['AVAILABLE', 'EMPTY', 'UNKNOWN']).optional(),
+      cup_stock_updated_at: z.string().min(1).optional()
+    })
+    .optional()
 });
 
 const getMachineProductsSchema = z.object({
